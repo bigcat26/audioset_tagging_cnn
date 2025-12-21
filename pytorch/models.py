@@ -26,6 +26,8 @@ class ConvBlock(nn.Module):
     def __init__(self, in_channels, out_channels):
         
         super(ConvBlock, self).__init__()
+        # 中文说明：典型的「两层 3x3 Conv + BN + ReLU」卷积块，
+        # 后续通过 pool_size / pool_type 控制时频维度下采样方式。
         
         self.conv1 = nn.Conv2d(in_channels=in_channels, 
                               out_channels=out_channels,
@@ -54,6 +56,7 @@ class ConvBlock(nn.Module):
         x = input
         x = F.relu_(self.bn1(self.conv1(x)))
         x = F.relu_(self.bn2(self.conv2(x)))
+        # 中文说明：pool_size=(time_pool, freq_pool)，对时频二维同时下采样。
         if pool_type == 'max':
             x = F.max_pool2d(x, kernel_size=pool_size)
         elif pool_type == 'avg':
@@ -72,6 +75,8 @@ class ConvBlock5x5(nn.Module):
     def __init__(self, in_channels, out_channels):
         
         super(ConvBlock5x5, self).__init__()
+        # 中文说明：简化卷积块（单层 5x5 Conv + BN + ReLU），
+        # 相比 ConvBlock(3x3x2) 参数更少，常用于较浅网络（如 Cnn6）。
         
         self.conv1 = nn.Conv2d(in_channels=in_channels, 
                               out_channels=out_channels,
@@ -136,11 +141,12 @@ class AttBlock(nn.Module):
             return torch.sigmoid(x)
 
 
-class Cnn14(nn.Module):
-    def __init__(self, sample_rate, window_size, hop_size, mel_bins, fmin, 
-        fmax, classes_num):
-        
-        super(Cnn14, self).__init__()
+class _ConfigurableCnn(nn.Module):
+    def __init__(self, sample_rate, window_size, hop_size, mel_bins, fmin,
+        fmax, classes_num, *, conv_block_class, channels, pool_sizes,
+        create_spec_augmenter, enable_specaug_in_forward, conv_dropout_p):
+
+        super(_ConfigurableCnn, self).__init__()
 
         window = 'hann'
         center = True
@@ -149,39 +155,48 @@ class Cnn14(nn.Module):
         amin = 1e-10
         top_db = None
 
+        self.enable_specaug_in_forward = enable_specaug_in_forward
+        self.conv_dropout_p = conv_dropout_p
+
         # Spectrogram extractor
-        self.spectrogram_extractor = Spectrogram(n_fft=window_size, hop_length=hop_size, 
-            win_length=window_size, window=window, center=center, pad_mode=pad_mode, 
+        # 中文说明：把 1D waveform 转成幅度谱 (spectrogram)，参数被冻结，不参与训练。
+        self.spectrogram_extractor = Spectrogram(n_fft=window_size, hop_length=hop_size,
+            win_length=window_size, window=window, center=center, pad_mode=pad_mode,
             freeze_parameters=True)
 
         # Logmel feature extractor
-        self.logmel_extractor = LogmelFilterBank(sr=sample_rate, n_fft=window_size, 
-            n_mels=mel_bins, fmin=fmin, fmax=fmax, ref=ref, amin=amin, top_db=top_db, 
+        # 中文说明：把 spectrogram 映射到 log-mel 频谱（更贴近人耳感知），参数同样冻结。
+        self.logmel_extractor = LogmelFilterBank(sr=sample_rate, n_fft=window_size,
+            n_mels=mel_bins, fmin=fmin, fmax=fmax, ref=ref, amin=amin, top_db=top_db,
             freeze_parameters=True)
 
-        # Spec augmenter
-        self.spec_augmenter = SpecAugmentation(time_drop_width=64, time_stripes_num=2, 
-            freq_drop_width=8, freq_stripes_num=2)
+        if create_spec_augmenter:
+            # Spec augmenter
+            # 中文说明：SpecAugment（训练时随机遮挡时间/频率条带），提升泛化。
+            self.spec_augmenter = SpecAugmentation(time_drop_width=64, time_stripes_num=2,
+                freq_drop_width=8, freq_stripes_num=2)
 
         self.bn0 = nn.BatchNorm2d(64)
+        # 中文说明：bn0 的用法比较特殊：对 mel 维做 BN（通过 transpose 把 mel 维挪到 channel 维）。
 
-        self.conv_block1 = ConvBlock(in_channels=1, out_channels=64)
-        self.conv_block2 = ConvBlock(in_channels=64, out_channels=128)
-        self.conv_block3 = ConvBlock(in_channels=128, out_channels=256)
-        self.conv_block4 = ConvBlock(in_channels=256, out_channels=512)
-        self.conv_block5 = ConvBlock(in_channels=512, out_channels=1024)
-        self.conv_block6 = ConvBlock(in_channels=1024, out_channels=2048)
+        in_channels = 1
+        for i, out_channels in enumerate(channels, start=1):
+            setattr(self, 'conv_block{}'.format(i), conv_block_class(in_channels=in_channels, out_channels=out_channels))
+            in_channels = out_channels
 
-        self.fc1 = nn.Linear(2048, 2048, bias=True)
-        self.fc_audioset = nn.Linear(2048, classes_num, bias=True)
-        
+        self.pool_sizes = pool_sizes
+
+        last_channels = channels[-1]
+        self.fc1 = nn.Linear(last_channels, last_channels, bias=True)
+        self.fc_audioset = nn.Linear(last_channels, classes_num, bias=True)
+
         self.init_weight()
 
     def init_weight(self):
         init_bn(self.bn0)
         init_layer(self.fc1)
         init_layer(self.fc_audioset)
- 
+
     def forward(self, input, mixup_lambda=None):
         """
         Input: (batch_size, data_length)"""
@@ -192,378 +207,101 @@ class Cnn14(nn.Module):
         x = x.transpose(1, 3)
         x = self.bn0(x)
         x = x.transpose(1, 3)
-        
-        if self.training:
+        # 中文说明：以上 transpose 是为了让 BatchNorm2d 在 mel_bins 维度上做归一化。
+
+        if self.training and self.enable_specaug_in_forward and hasattr(self, 'spec_augmenter'):
             x = self.spec_augmenter(x)
 
         # Mixup on spectrogram
+        # 中文说明：mixup 在时频图上进行（而不是 waveform），提高鲁棒性。
         if self.training and mixup_lambda is not None:
             x = do_mixup(x, mixup_lambda)
 
-        x = self.conv_block1(x, pool_size=(2, 2), pool_type='avg')
-        x = F.dropout(x, p=0.2, training=self.training)
-        x = self.conv_block2(x, pool_size=(2, 2), pool_type='avg')
-        x = F.dropout(x, p=0.2, training=self.training)
-        x = self.conv_block3(x, pool_size=(2, 2), pool_type='avg')
-        x = F.dropout(x, p=0.2, training=self.training)
-        x = self.conv_block4(x, pool_size=(2, 2), pool_type='avg')
-        x = F.dropout(x, p=0.2, training=self.training)
-        x = self.conv_block5(x, pool_size=(2, 2), pool_type='avg')
-        x = F.dropout(x, p=0.2, training=self.training)
-        x = self.conv_block6(x, pool_size=(1, 1), pool_type='avg')
-        x = F.dropout(x, p=0.2, training=self.training)
+        for i, pool_size in enumerate(self.pool_sizes, start=1):
+            conv_block = getattr(self, 'conv_block{}'.format(i))
+            x = conv_block(x, pool_size=pool_size, pool_type='avg')
+            if self.conv_dropout_p > 0:
+                x = F.dropout(x, p=self.conv_dropout_p, training=self.training)
+
         x = torch.mean(x, dim=3)
-        
+        # 中文说明：对频率维（mel 维）做平均池化，得到 (batch, channels, time)。
+
         (x1, _) = torch.max(x, dim=2)
         x2 = torch.mean(x, dim=2)
         x = x1 + x2
+        # 中文说明：对时间维做 (max + mean) 汇聚，得到 clip-level 表征。
+
         x = F.dropout(x, p=0.5, training=self.training)
         x = F.relu_(self.fc1(x))
         embedding = F.dropout(x, p=0.5, training=self.training)
         clipwise_output = torch.sigmoid(self.fc_audioset(x))
-        
+        # 中文说明：clipwise_output 是多标签概率（sigmoid），embedding 常用于检索/下游任务。
+
         output_dict = {'clipwise_output': clipwise_output, 'embedding': embedding}
 
         return output_dict
 
 
-class Cnn14_no_specaug(nn.Module):
+class Cnn14(_ConfigurableCnn):
     def __init__(self, sample_rate, window_size, hop_size, mel_bins, fmin, 
         fmax, classes_num):
-        
-        super(Cnn14_no_specaug, self).__init__()
 
-        window = 'hann'
-        center = True
-        pad_mode = 'reflect'
-        ref = 1.0
-        amin = 1e-10
-        top_db = None
-
-        # Spectrogram extractor
-        self.spectrogram_extractor = Spectrogram(n_fft=window_size, hop_length=hop_size, 
-            win_length=window_size, window=window, center=center, pad_mode=pad_mode, 
-            freeze_parameters=True)
-
-        # Logmel feature extractor
-        self.logmel_extractor = LogmelFilterBank(sr=sample_rate, n_fft=window_size, 
-            n_mels=mel_bins, fmin=fmin, fmax=fmax, ref=ref, amin=amin, top_db=top_db, 
-            freeze_parameters=True)
-
-        self.bn0 = nn.BatchNorm2d(64)
-
-        self.conv_block1 = ConvBlock(in_channels=1, out_channels=64)
-        self.conv_block2 = ConvBlock(in_channels=64, out_channels=128)
-        self.conv_block3 = ConvBlock(in_channels=128, out_channels=256)
-        self.conv_block4 = ConvBlock(in_channels=256, out_channels=512)
-        self.conv_block5 = ConvBlock(in_channels=512, out_channels=1024)
-        self.conv_block6 = ConvBlock(in_channels=1024, out_channels=2048)
-
-        self.fc1 = nn.Linear(2048, 2048, bias=True)
-        self.fc_audioset = nn.Linear(2048, classes_num, bias=True)
-        
-        self.init_weight()
-
-    def init_weight(self):
-        init_bn(self.bn0)
-        init_layer(self.fc1)
-        init_layer(self.fc_audioset)
- 
-    def forward(self, input, mixup_lambda=None):
-        """
-        Input: (batch_size, data_length)"""
-
-        x = self.spectrogram_extractor(input)   # (batch_size, 1, time_steps, freq_bins)
-        x = self.logmel_extractor(x)    # (batch_size, 1, time_steps, mel_bins)
-        
-        x = x.transpose(1, 3)
-        x = self.bn0(x)
-        x = x.transpose(1, 3)
-        
-        # Mixup on spectrogram
-        if self.training and mixup_lambda is not None:
-            x = do_mixup(x, mixup_lambda)
-        
-        x = self.conv_block1(x, pool_size=(2, 2), pool_type='avg')
-        x = F.dropout(x, p=0.2, training=self.training)
-        x = self.conv_block2(x, pool_size=(2, 2), pool_type='avg')
-        x = F.dropout(x, p=0.2, training=self.training)
-        x = self.conv_block3(x, pool_size=(2, 2), pool_type='avg')
-        x = F.dropout(x, p=0.2, training=self.training)
-        x = self.conv_block4(x, pool_size=(2, 2), pool_type='avg')
-        x = F.dropout(x, p=0.2, training=self.training)
-        x = self.conv_block5(x, pool_size=(2, 2), pool_type='avg')
-        x = F.dropout(x, p=0.2, training=self.training)
-        x = self.conv_block6(x, pool_size=(1, 1), pool_type='avg')
-        x = F.dropout(x, p=0.2, training=self.training)
-        x = torch.mean(x, dim=3)
-        
-        (x1, _) = torch.max(x, dim=2)
-        x2 = torch.mean(x, dim=2)
-        x = x1 + x2
-        x = F.dropout(x, p=0.5, training=self.training)
-        x = F.relu_(self.fc1(x))
-        embedding = F.dropout(x, p=0.5, training=self.training)
-        clipwise_output = torch.sigmoid(self.fc_audioset(x))
-        
-        output_dict = {'clipwise_output': clipwise_output, 'embedding': embedding}
-
-        return output_dict
+        super(Cnn14, self).__init__(sample_rate, window_size, hop_size, mel_bins, fmin,
+            fmax, classes_num, conv_block_class=ConvBlock,
+            channels=[64, 128, 256, 512, 1024, 2048],
+            pool_sizes=[(2, 2), (2, 2), (2, 2), (2, 2), (2, 2), (1, 1)],
+            create_spec_augmenter=True, enable_specaug_in_forward=True,
+            conv_dropout_p=0.2)
 
 
-class Cnn14_no_dropout(nn.Module):
+class Cnn14_no_specaug(_ConfigurableCnn):
     def __init__(self, sample_rate, window_size, hop_size, mel_bins, fmin, 
         fmax, classes_num):
-        
-        super(Cnn14_no_dropout, self).__init__()
 
-        window = 'hann'
-        center = True
-        pad_mode = 'reflect'
-        ref = 1.0
-        amin = 1e-10
-        top_db = None
+        super(Cnn14_no_specaug, self).__init__(sample_rate, window_size, hop_size, mel_bins, fmin,
+            fmax, classes_num, conv_block_class=ConvBlock,
+            channels=[64, 128, 256, 512, 1024, 2048],
+            pool_sizes=[(2, 2), (2, 2), (2, 2), (2, 2), (2, 2), (1, 1)],
+            create_spec_augmenter=False, enable_specaug_in_forward=False,
+            conv_dropout_p=0.2)
 
-        # Spectrogram extractor
-        self.spectrogram_extractor = Spectrogram(n_fft=window_size, hop_length=hop_size, 
-            win_length=window_size, window=window, center=center, pad_mode=pad_mode, 
-            freeze_parameters=True)
-
-        # Logmel feature extractor
-        self.logmel_extractor = LogmelFilterBank(sr=sample_rate, n_fft=window_size, 
-            n_mels=mel_bins, fmin=fmin, fmax=fmax, ref=ref, amin=amin, top_db=top_db, 
-            freeze_parameters=True)
-
-        # Spec augmenter
-        self.spec_augmenter = SpecAugmentation(time_drop_width=64, time_stripes_num=2, 
-            freq_drop_width=8, freq_stripes_num=2)
-
-        self.bn0 = nn.BatchNorm2d(64)
-
-        self.conv_block1 = ConvBlock(in_channels=1, out_channels=64)
-        self.conv_block2 = ConvBlock(in_channels=64, out_channels=128)
-        self.conv_block3 = ConvBlock(in_channels=128, out_channels=256)
-        self.conv_block4 = ConvBlock(in_channels=256, out_channels=512)
-        self.conv_block5 = ConvBlock(in_channels=512, out_channels=1024)
-        self.conv_block6 = ConvBlock(in_channels=1024, out_channels=2048)
-
-        self.fc1 = nn.Linear(2048, 2048, bias=True)
-        self.fc_audioset = nn.Linear(2048, classes_num, bias=True)
-        
-        self.init_weight()
-
-    def init_weight(self):
-        init_bn(self.bn0)
-        init_layer(self.fc1)
-        init_layer(self.fc_audioset)
- 
-    def forward(self, input, mixup_lambda=None):
-        """
-        Input: (batch_size, data_length)"""
-
-        x = self.spectrogram_extractor(input)   # (batch_size, 1, time_steps, freq_bins)
-        x = self.logmel_extractor(x)    # (batch_size, 1, time_steps, mel_bins)
-        
-        x = x.transpose(1, 3)
-        x = self.bn0(x)
-        x = x.transpose(1, 3)
-        
-        if self.training:
-            x = self.spec_augmenter(x)
-
-        # Mixup on spectrogram
-        if self.training and mixup_lambda is not None:
-            x = do_mixup(x, mixup_lambda)
-        
-        x = self.conv_block1(x, pool_size=(2, 2), pool_type='avg')
-        x = self.conv_block2(x, pool_size=(2, 2), pool_type='avg')
-        x = self.conv_block3(x, pool_size=(2, 2), pool_type='avg')
-        x = self.conv_block4(x, pool_size=(2, 2), pool_type='avg')
-        x = self.conv_block5(x, pool_size=(2, 2), pool_type='avg')
-        x = self.conv_block6(x, pool_size=(1, 1), pool_type='avg')
-        x = torch.mean(x, dim=3)
-        
-        (x1, _) = torch.max(x, dim=2)
-        x2 = torch.mean(x, dim=2)
-        x = x1 + x2
-        x = F.dropout(x, p=0.5, training=self.training)
-        x = F.relu_(self.fc1(x))
-        embedding = F.dropout(x, p=0.5, training=self.training)
-        clipwise_output = torch.sigmoid(self.fc_audioset(x))
-        
-        output_dict = {'clipwise_output': clipwise_output, 'embedding': embedding}
-
-        return output_dict
-
-
-class Cnn6(nn.Module):
+class Cnn14_no_dropout(_ConfigurableCnn):
     def __init__(self, sample_rate, window_size, hop_size, mel_bins, fmin, 
         fmax, classes_num):
-        
-        super(Cnn6, self).__init__()
 
-        window = 'hann'
-        center = True
-        pad_mode = 'reflect'
-        ref = 1.0
-        amin = 1e-10
-        top_db = None
-
-        # Spectrogram extractor
-        self.spectrogram_extractor = Spectrogram(n_fft=window_size, hop_length=hop_size, 
-            win_length=window_size, window=window, center=center, pad_mode=pad_mode, 
-            freeze_parameters=True)
-
-        # Logmel feature extractor
-        self.logmel_extractor = LogmelFilterBank(sr=sample_rate, n_fft=window_size, 
-            n_mels=mel_bins, fmin=fmin, fmax=fmax, ref=ref, amin=amin, top_db=top_db, 
-            freeze_parameters=True)
-
-        # Spec augmenter
-        self.spec_augmenter = SpecAugmentation(time_drop_width=64, time_stripes_num=2, 
-            freq_drop_width=8, freq_stripes_num=2)
-
-        self.bn0 = nn.BatchNorm2d(64)
-
-        self.conv_block1 = ConvBlock5x5(in_channels=1, out_channels=64)
-        self.conv_block2 = ConvBlock5x5(in_channels=64, out_channels=128)
-        self.conv_block3 = ConvBlock5x5(in_channels=128, out_channels=256)
-        self.conv_block4 = ConvBlock5x5(in_channels=256, out_channels=512)
-
-        self.fc1 = nn.Linear(512, 512, bias=True)
-        self.fc_audioset = nn.Linear(512, classes_num, bias=True)
-        
-        self.init_weight()
-
-    def init_weight(self):
-        init_bn(self.bn0)
-        init_layer(self.fc1)
-        init_layer(self.fc_audioset)
- 
-    def forward(self, input, mixup_lambda=None):
-        """
-        Input: (batch_size, data_length)"""
-
-        x = self.spectrogram_extractor(input)   # (batch_size, 1, time_steps, freq_bins)
-        x = self.logmel_extractor(x)    # (batch_size, 1, time_steps, mel_bins)
-        
-        x = x.transpose(1, 3)
-        x = self.bn0(x)
-        x = x.transpose(1, 3)
-        
-        if self.training:
-            x = self.spec_augmenter(x)
-
-        # Mixup on spectrogram
-        if self.training and mixup_lambda is not None:
-            x = do_mixup(x, mixup_lambda)
-        
-        x = self.conv_block1(x, pool_size=(2, 2), pool_type='avg')
-        x = F.dropout(x, p=0.2, training=self.training)
-        x = self.conv_block2(x, pool_size=(2, 2), pool_type='avg')
-        x = F.dropout(x, p=0.2, training=self.training)
-        x = self.conv_block3(x, pool_size=(2, 2), pool_type='avg')
-        x = F.dropout(x, p=0.2, training=self.training)
-        x = self.conv_block4(x, pool_size=(2, 2), pool_type='avg')
-        x = F.dropout(x, p=0.2, training=self.training)
-        x = torch.mean(x, dim=3)
-        
-        (x1, _) = torch.max(x, dim=2)
-        x2 = torch.mean(x, dim=2)
-        x = x1 + x2
-        x = F.dropout(x, p=0.5, training=self.training)
-        x = F.relu_(self.fc1(x))
-        embedding = F.dropout(x, p=0.5, training=self.training)
-        clipwise_output = torch.sigmoid(self.fc_audioset(x))
-        
-        output_dict = {'clipwise_output': clipwise_output, 'embedding': embedding}
-
-        return output_dict
+        super(Cnn14_no_dropout, self).__init__(sample_rate, window_size, hop_size, mel_bins, fmin,
+            fmax, classes_num, conv_block_class=ConvBlock,
+            channels=[64, 128, 256, 512, 1024, 2048],
+            pool_sizes=[(2, 2), (2, 2), (2, 2), (2, 2), (2, 2), (1, 1)],
+            create_spec_augmenter=True, enable_specaug_in_forward=True,
+            conv_dropout_p=0.0)
 
 
-class Cnn10(nn.Module):
+class Cnn6(_ConfigurableCnn):
     def __init__(self, sample_rate, window_size, hop_size, mel_bins, fmin, 
         fmax, classes_num):
-        
-        super(Cnn10, self).__init__()
 
-        window = 'hann'
-        center = True
-        pad_mode = 'reflect'
-        ref = 1.0
-        amin = 1e-10
-        top_db = None
+        super(Cnn6, self).__init__(sample_rate, window_size, hop_size, mel_bins, fmin,
+            fmax, classes_num, conv_block_class=ConvBlock5x5,
+            channels=[64, 128, 256, 512],
+            pool_sizes=[(2, 2), (2, 2), (2, 2), (2, 2)],
+            create_spec_augmenter=True, enable_specaug_in_forward=True,
+            conv_dropout_p=0.2)
 
-        # Spectrogram extractor
-        self.spectrogram_extractor = Spectrogram(n_fft=window_size, hop_length=hop_size, 
-            win_length=window_size, window=window, center=center, pad_mode=pad_mode, 
-            freeze_parameters=True)
 
-        # Logmel feature extractor
-        self.logmel_extractor = LogmelFilterBank(sr=sample_rate, n_fft=window_size, 
-            n_mels=mel_bins, fmin=fmin, fmax=fmax, ref=ref, amin=amin, top_db=top_db, 
-            freeze_parameters=True)
+class Cnn10(_ConfigurableCnn):
+    def __init__(self, sample_rate, window_size, hop_size, mel_bins, fmin, 
+        fmax, classes_num):
 
-        # Spec augmenter
-        self.spec_augmenter = SpecAugmentation(time_drop_width=64, time_stripes_num=2, 
-            freq_drop_width=8, freq_stripes_num=2)
+        super(Cnn10, self).__init__(sample_rate, window_size, hop_size, mel_bins, fmin,
+            fmax, classes_num, conv_block_class=ConvBlock,
+            channels=[64, 128, 256, 512],
+            pool_sizes=[(2, 2), (2, 2), (2, 2), (2, 2)],
+            create_spec_augmenter=True, enable_specaug_in_forward=True,
+            conv_dropout_p=0.2)
 
-        self.bn0 = nn.BatchNorm2d(64)
-
-        self.conv_block1 = ConvBlock(in_channels=1, out_channels=64)
-        self.conv_block2 = ConvBlock(in_channels=64, out_channels=128)
-        self.conv_block3 = ConvBlock(in_channels=128, out_channels=256)
-        self.conv_block4 = ConvBlock(in_channels=256, out_channels=512)
-
-        self.fc1 = nn.Linear(512, 512, bias=True)
-        self.fc_audioset = nn.Linear(512, classes_num, bias=True)
-        
-        self.init_weight()
-
-    def init_weight(self):
-        init_bn(self.bn0)
-        init_layer(self.fc1)
-        init_layer(self.fc_audioset)
- 
-    def forward(self, input, mixup_lambda=None):
-        """
-        Input: (batch_size, data_length)"""
-
-        x = self.spectrogram_extractor(input)   # (batch_size, 1, time_steps, freq_bins)
-        x = self.logmel_extractor(x)    # (batch_size, 1, time_steps, mel_bins)
-        
-        x = x.transpose(1, 3)
-        x = self.bn0(x)
-        x = x.transpose(1, 3)
-        
-        if self.training:
-            x = self.spec_augmenter(x)
-
-        # Mixup on spectrogram
-        if self.training and mixup_lambda is not None:
-            x = do_mixup(x, mixup_lambda)
-        
-        x = self.conv_block1(x, pool_size=(2, 2), pool_type='avg')
-        x = F.dropout(x, p=0.2, training=self.training)
-        x = self.conv_block2(x, pool_size=(2, 2), pool_type='avg')
-        x = F.dropout(x, p=0.2, training=self.training)
-        x = self.conv_block3(x, pool_size=(2, 2), pool_type='avg')
-        x = F.dropout(x, p=0.2, training=self.training)
-        x = self.conv_block4(x, pool_size=(2, 2), pool_type='avg')
-        x = F.dropout(x, p=0.2, training=self.training)
-        x = torch.mean(x, dim=3)
-        
-        (x1, _) = torch.max(x, dim=2)
-        x2 = torch.mean(x, dim=2)
-        x = x1 + x2
-        x = F.dropout(x, p=0.5, training=self.training)
-        x = F.relu_(self.fc1(x))
-        embedding = F.dropout(x, p=0.5, training=self.training)
-        clipwise_output = torch.sigmoid(self.fc_audioset(x))
-        
-        output_dict = {'clipwise_output': clipwise_output, 'embedding': embedding}
-
-        return output_dict
+        # 中文说明：Cnn10 使用「两层 3x3」卷积块（ConvBlock）+ 4 个 stage；
+        # 相比 Cnn6（5x5 单卷积块）表达能力更强，但仍比 Cnn14 浅。
 
 
 def _resnet_conv3x3(in_planes, out_planes):
